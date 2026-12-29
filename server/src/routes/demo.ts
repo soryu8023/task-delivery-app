@@ -12,14 +12,18 @@ export async function registerDemoRoutes(app: FastifyInstance, ctx: AppContext):
   const ensureDemo = () => {
     if (!config.DEMO_MODE) throw notFound();
   };
+  // 生产关闭演示时先返回 404，不暴露演示端点存在性；演示环境仍要求登录。
+  const demoGuard = async () => {
+    ensureDemo();
+  };
 
-  app.get('/api/v1/demo/users', { preHandler: authGuard }, async () => {
+  app.get('/api/v1/demo/users', { preHandler: [demoGuard, authGuard] }, async () => {
     ensureDemo();
     const rows = await db.all<Record<string, any>>(db.client, "SELECT id, username, display_name, system_role FROM users WHERE status='active' ORDER BY created_at");
     return { items: rows.map((u) => ({ id: u.id, username: u.username, displayName: u.display_name, systemRole: u.system_role })) };
   });
 
-  app.post('/api/v1/demo/actor', { preHandler: authGuard }, async (request, reply) => {
+  app.post('/api/v1/demo/actor', { preHandler: [demoGuard, authGuard] }, async (request, reply) => {
     ensureDemo();
     const auth = requireAuth(request);
     const body = (request.body ?? {}) as { actorId?: string; userId?: string };
@@ -51,7 +55,7 @@ export async function registerDemoRoutes(app: FastifyInstance, ctx: AppContext):
     return reply.send(sessionPayload(ctx, request));
   });
 
-  app.post('/api/v1/demo/flags', { preHandler: authGuard }, async (request) => {
+  app.post('/api/v1/demo/flags', { preHandler: [demoGuard, authGuard] }, async (request) => {
     ensureDemo();
     const auth = requireAuth(request);
     const body = (request.body ?? {}) as Record<string, boolean>;
@@ -65,7 +69,7 @@ export async function registerDemoRoutes(app: FastifyInstance, ctx: AppContext):
     return { flags: merged };
   });
 
-  app.post('/api/v1/demo/reset', { preHandler: authGuard }, async (request) => {
+  app.post('/api/v1/demo/reset', { preHandler: [demoGuard, authGuard] }, async (request) => {
     ensureDemo();
     const auth = requireAuth(request);
     if (auth.actor.systemRole !== 'admin') {

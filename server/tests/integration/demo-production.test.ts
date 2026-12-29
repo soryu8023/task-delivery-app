@@ -51,10 +51,10 @@ describe('正式环境演示接口隔离', () => {
     expect(Number(afterAudit!.c)).toBe(Number(beforeAudit!.c));
   });
 
-  it('未登录访问演示端点返回 401（正常鉴权），不是数据泄露', async () => {
+  it('生产未登录访问演示端点直接返回 404，不暴露端点存在性', async () => {
     ctx = await createTestApp({ DEMO_MODE: '0' });
     const res = await ctx.app.inject({ method: 'GET', url: '/api/v1/demo/users' });
-    expect(res.statusCode).toBe(401);
+    expect(res.statusCode).toBe(404);
   });
 
   it('DEMO_MODE=1 时演示身份目录与切换能力保留', async () => {
