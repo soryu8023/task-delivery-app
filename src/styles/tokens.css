@@ -1,0 +1,22 @@
+:root {
+  --bg: #f4f6f8;
+  --surface: #ffffff;
+  --surface-2: #f8fafb;
+  --border: #d8dee5;
+  --border-control: #7a8796;
+  --text: #18222d;
+  --text-muted: #55616e;
+  --primary: #1f3a5f;
+  --primary-hover: #162c49;
+  --primary-soft: #eaf0f6;
+  --success: #1e6b45;
+  --success-soft: #e8f3ed;
+  --warning: #8a5a00;
+  --warning-soft: #fbf2df;
+  --danger: #a4261b;
+  --danger-soft: #f9eae8;
+  --focus: #1d4ed8;
+  --radius: 6px;
+  --shadow-pop: 0 8px 24px rgba(24, 34, 45, 0.12);
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}

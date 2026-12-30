@@ -1,0 +1,14 @@
+node_modules/
+dist/
+dist-mock/
+coverage/
+*.local
+*.log
+.DS_Store
+.agentflow/
+.env
+.env.*
+*.tsbuildinfo
+
+data/
+server/dist/

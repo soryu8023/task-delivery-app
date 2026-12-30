@@ -1,0 +1,737 @@
+openapi: 3.1.0
+info:
+  title: Workplan API
+  version: 1.0.0
+  description: |
+    Workplan 后端 HTTP API（/api/v1）。成功响应直接返回业务对象；失败统一返回
+    `{"error":{code,message,fieldErrors,details,retryable,mayHaveSucceeded,requestId}}`。
+    除登录、健康检查、公共运行时配置外均需 `wp_session` Cookie；非 GET 请求需 `X-CSRF-Token` 与 `wp_csrf` 一致。
+    业务写请求需 `Idempotency-Key`（1–128 可见 ASCII）。
+servers:
+  - url: /api/v1
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: wp_session
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, maxLength: 128 }
+    CsrfToken:
+      name: X-CSRF-Token
+      in: header
+      required: true
+      schema: { type: string }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, fieldErrors, details, retryable, mayHaveSucceeded, requestId]
+          properties:
+            code:
+              type: string
+              enum: [VALIDATION, UNAUTHENTICATED, FORBIDDEN, NOT_FOUND, CONFLICT, IDEMPOTENCY_CONFLICT,
+                     IDEMPOTENCY_EXPIRED, INVALID_STATE, DELIVERED_LOCKED, BATCH_TASK_LOCKED,
+                     BATCH_OPERATION_REJECTED, CYCLE, FILE_STORAGE, PAYLOAD_TOO_LARGE,
+                     UNSUPPORTED_MEDIA_TYPE, RATE_LIMITED, INTERNAL]
+            message: { type: string }
+            fieldErrors: { type: object, additionalProperties: { type: string } }
+            details: { type: object, additionalProperties: true }
+            retryable: { type: boolean }
+            mayHaveSucceeded: { type: boolean }
+            requestId: { type: string }
+    Task:
+      type: object
+      additionalProperties: true
+      required: [id, title, listId, status, priority, version]
+      properties:
+        id: { type: string }
+        title: { type: string, maxLength: 120 }
+        description: { type: string, maxLength: 2000 }
+        listId: { type: string }
+        projectId: { type: [string, 'null'] }
+        assigneeId: { type: [string, 'null'] }
+        dueDate: { type: [string, 'null'], format: date }
+        commitmentDate: { type: [string, 'null'], format: date, description: 任务级承诺日期（Q-01 A）；未设置为 null }
+        priority: { type: string, enum: [high, medium, low] }
+        tags: { type: array, items: { type: string }, maxItems: 10 }
+        estimateHours: { type: [number, 'null'] }
+        status: { type: string, enum: [todo, done, archived] }
+        recurrence: { type: string, enum: [none, daily, weekly] }
+        version: { type: integer }
+    Batch:
+      type: object
+      additionalProperties: true
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        name: { type: string }
+        status: { type: string, enum: [draft, approving, pending_confirmation, delivered, cancelled] }
+        currentCandidate: { type: [object, 'null'] }
+    TaskPage:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Task' } }
+        nextCursor: { type: [string, 'null'] }
+        hasMore: { type: boolean }
+        total: { type: integer }
+    ReportLifecycle:
+      type: object
+      required: [status, disposition, supersededBy, expiredAt, expiredReason, expiredReasonText]
+      properties:
+        status: { type: string, enum: [valid, expired] }
+        disposition:
+          type: string
+          enum: [valid, expired, superseded]
+          description: status=expired 且 supersededBy 非空时为 superseded
+        supersededBy: { type: [string, 'null'], description: 替代该报告的新报告 ID }
+        expiredAt: { type: [string, 'null'], format: date-time }
+        expiredReason:
+          type: [string, 'null']
+          enum: [CANDIDATE_CHANGED, EVIDENCE_VERSION_CHANGED, APPROVAL_CHANGED, BATCH_STATUS_CHANGED,
+                 COMMITMENT_CHANGED, TASK_SCHEDULE_CHANGED, DEPENDENCY_CHANGED, MILESTONE_CHANGED,
+                 PROJECT_CAPACITY_CHANGED, AS_OF_DATE_ROLLOVER, SUPERSEDED_BY_NEW_REPORT, null]
+        expiredReasonText: { type: [string, 'null'] }
+    LatestReport:
+      allOf:
+        - type: object
+          properties:
+            id: { type: string }
+            generatedAt: { type: string, format: date-time }
+        - $ref: '#/components/schemas/ReportLifecycle'
+    ExpirationEvent:
+      type: object
+      properties:
+        id: { type: string }
+        triggerType: { type: string }
+        triggerObjectId: { type: [string, 'null'] }
+        reason: { type: string }
+        comparison: { type: [object, 'null'], additionalProperties: true }
+        expiredAt: { type: string, format: date-time }
+    SessionLimits:
+      type: object
+      required: [maxUploadMb, maxCsvBytes]
+      properties:
+        maxUploadMb: { type: number }
+        maxCsvBytes: { type: integer }
+    SavedView:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string, maxLength: 60 }
+        query: { type: object, additionalProperties: true }
+        sort: { type: string, enum: [default, due_asc, due_desc, priority_desc, created_desc, updated_desc] }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+paths:
+  /healthz:
+    get:
+      summary: 存活检查
+      security: []
+      responses: { '200': { description: OK } }
+  /readyz:
+    get:
+      summary: 就绪检查（数据库/迁移/前端制品）
+      description: |
+        返回数据库与迁移状态，并附带 `frontend` 只读摘要。
+        `apiMode=server` 且 `ok=true` 才表示服务的是正式前端制品；
+        `mock`/`unknown` 时 `ok=false`，监控应告警。
+      security: []
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, version, migrations, time, frontend]
+                properties:
+                  status: { type: string }
+                  version: { type: string }
+                  migrations: { type: integer }
+                  time: { type: string }
+                  frontend:
+                    type: object
+                    required: [ok, apiMode]
+                    properties:
+                      ok: { type: boolean }
+                      apiMode:
+                        type: string
+                        enum: [server, mock, missing, not-served, unknown]
+        '503': { description: Not ready }
+  /public/config:
+    get:
+      summary: 公共运行时配置（登录页也需要）
+      description: |
+        无认证、只读、无数据库查询；仅返回服务端 `DEMO_MODE` 的运行时布尔值。
+        响应禁止缓存；前端在失败或字段非法时按非演示处理（fail-closed）。
+      security: []
+      responses:
+        '200':
+          description: 运行时演示开关
+          headers:
+            Cache-Control:
+              description: 固定 no-store
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [demoMode]
+                properties:
+                  demoMode: { type: boolean }
+  /auth/login:
+    post:
+      summary: 用户名密码登录
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, format: password }
+      responses:
+        '200': { description: 会话与 CSRF token }
+        '401': { description: 用户名或密码错误, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: 登录限流 }
+  /auth/logout:
+    post:
+      summary: 登出当前会话
+      security: [{ sessionCookie: [] }]
+      responses: { '204': { description: 已登出 }, '401': { description: 未登录 } }
+  /auth/session:
+    get:
+      summary: 当前会话、today、csrf、上传/CSV 限制
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: 会话
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [serverTime, today, timezone, demoMode, user, limits]
+                properties:
+                  serverTime: { type: string, format: date-time }
+                  today: { type: string, format: date }
+                  timezone: { type: string }
+                  demoMode: { type: boolean }
+                  csrfToken: { type: string }
+                  user:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      username: { type: string }
+                      displayName: { type: string }
+                      systemRole: { type: string, enum: [user, admin] }
+                      dailyCapacityHours: { type: number }
+                      timezone: { type: string }
+                      mustChangePassword: { type: boolean }
+                  limits: { $ref: '#/components/schemas/SessionLimits' }
+        '401': { description: 未登录 }
+  /auth/me:
+    patch:
+      summary: 修改本人显示名/时区/日容量
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CsrfToken' }]
+      responses: { '200': { description: 已更新 }, '422': { description: 校验失败 } }
+  /auth/change-password:
+    post:
+      summary: 修改本人密码
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CsrfToken' }]
+      responses: { '200': { description: 已修改 }, '401': { description: 当前密码错误 } }
+  /bootstrap:
+    get:
+      summary: 启动引导（用户/可见项目/清单/视图/能力）
+      security: [{ sessionCookie: [] }]
+      responses: { '200': { description: 引导数据 } }
+  /home:
+    get:
+      summary: 首页今日待办/项目风险/交付待办
+      security: [{ sessionCookie: [] }]
+      responses: { '200': { description: 首页数据 } }
+  /users:
+    get:
+      summary: 用户目录（directory/project）
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: scope, in: query, schema: { type: string, enum: [directory, project] } }
+        - { name: projectId, in: query, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string } }
+      responses: { '200': { description: 目录 }, '403': { description: 无权限 }, '404': { description: 项目不可见 } }
+  /compat/database:
+    get:
+      summary: 迁移期旧 DTO 只读投影（仅当前身份可见数据）
+      security: [{ sessionCookie: [] }]
+      responses: { '200': { description: 旧版 Database 形状 }, '401': { description: 未登录 } }
+  /tasks:
+    get:
+      summary: 任务列表/搜索/筛选/分页
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: view, in: query, description: 'today=待办且 due_date=当前时区今天；overdue=待办且 due_date<今天；archive=已归档；all=未归档', schema: { type: string, enum: [today, overdue, archive, all] } }
+        - { name: status, in: query, schema: { type: string, enum: [todo, done, archived, all] } }
+        - { name: listId, in: query, schema: { type: string } }
+        - { name: projectId, in: query, schema: { type: string } }
+        - { name: assigneeId, in: query, schema: { type: string } }
+        - { name: priority, in: query, schema: { type: string, enum: [high, medium, low] } }
+        - { name: sort, in: query, schema: { type: string, enum: [default, due_asc, due_desc, priority_desc, created_desc, updated_desc] } }
+        - { name: limit, in: query, description: '必须为 1–200 的整数；越界/非整数返回 422 fieldErrors.limit', schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, description: '键集游标（不透明 base64url JSON）；非法返回 422 fieldErrors.cursor', schema: { type: string } }
+      responses:
+        '200':
+          description: 任务分页
+          content: { application/json: { schema: { $ref: '#/components/schemas/TaskPage' } } }
+    post:
+      summary: 创建任务
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string }
+                description: { type: string }
+                listId: { type: string }
+                assigneeId: { type: [string, 'null'] }
+                dueDate: { type: [string, 'null'], format: date }
+                commitmentDate: { type: [string, 'null'], format: date }
+                priority: { type: string, enum: [high, medium, low] }
+                tags: { type: array, items: { type: string } }
+                estimateHours: { type: [number, 'null'] }
+                recurrence: { type: string, enum: [none, daily, weekly] }
+                milestoneIds: { type: array, items: { type: string } }
+      responses:
+        '201': { description: 已创建, content: { application/json: { schema: { $ref: '#/components/schemas/Task' } } } }
+        '409': { description: 幂等冲突 }
+        '422': { description: 校验失败 }
+  /tasks/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: 任务详情
+      security: [{ sessionCookie: [] }]
+      responses: { '200': { description: 任务 }, '404': { description: 不存在或无权 } }
+    patch:
+      summary: 编辑任务（必须携带 version 乐观锁）
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              properties:
+                version: { type: integer, description: 当前任务版本；缺失/非整数 422，落后 409 details.reason=VERSION_CONFLICT }
+                title: { type: string, maxLength: 120 }
+                description: { type: string, maxLength: 2000 }
+                listId: { type: string }
+                assigneeId: { type: [string, 'null'] }
+                dueDate: { type: [string, 'null'], format: date }
+                commitmentDate: { type: [string, 'null'], format: date }
+                priority: { type: string, enum: [high, medium, low] }
+                tags: { type: array, items: { type: string }, maxItems: 10 }
+                estimateHours: { type: [number, 'null'] }
+                recurrence: { type: string, enum: [none, daily, weekly] }
+                milestoneIds: { type: array, items: { type: string } }
+      responses:
+        '200': { description: 任务, content: { application/json: { schema: { $ref: '#/components/schemas/Task' } } } }
+        '403': { description: 无权限 }
+        '404': { description: 不存在 }
+        '409': { description: 版本冲突 / 重复期次冲突 / 批次锁定 }
+        '422': { description: 校验失败（含 version 必填） }
+    delete:
+      summary: 逻辑删除任务
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CsrfToken' }]
+      responses: { '200': { description: 已删除 }, '409': { description: 批次锁定 } }
+  /tasks/{id}/complete:
+    post:
+      summary: 完成任务（重复任务同事务生成下一期）
+      security: [{ sessionCookie: [] }]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }, { $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CsrfToken' }]
+      responses: { '200': { description: 完成结果（task/generatedTaskId/generatedPeriodDueDate） } }
+  /tasks/{id}/reopen:
+    post: { summary: 恢复任务, security: [{ sessionCookie: [] }], responses: { '200': { description: 已恢复 } } }
+  /tasks/{id}/postpone:
+    post: { summary: 明天再提醒（只改 remind_after）, security: [{ sessionCookie: [] }], responses: { '200': { description: 已延后 } } }
+  /tasks/{id}/archive:
+    post: { summary: 单条归档, security: [{ sessionCookie: [] }], responses: { '200': { description: 已归档 } } }
+  /tasks/{id}/unarchive:
+    post: { summary: 取消归档, security: [{ sessionCookie: [] }], responses: { '200': { description: 已取消归档 } } }
+  /tasks/batch-archive:
+    post:
+      summary: 批量归档（全有或全无）
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CsrfToken' }]
+      responses: { '200': { description: 已归档 }, '409': { description: BATCH_OPERATION_REJECTED } }
+  /tasks/move:
+    post:
+      summary: 批量移动（全有或全无）
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CsrfToken' }]
+      responses: { '200': { description: 已移动 }, '409': { description: BATCH_TASK_LOCKED } }
+  /tasks/import/preview:
+    post:
+      summary: CSV 预览（不写任务）
+      description: 固定 8 列 title,list,due_date,priority,tags,assignee,estimate_hours,description；UTF-8 可带 BOM；≤1000 行；大小上限取 MAX_CSV_BYTES（默认 1 MiB）。
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: 预览结果（逐行校验，不落任务） }
+        '413': { description: PAYLOAD_TOO_LARGE（文案动态使用 MAX_CSV_BYTES） }
+        '422': { description: 空文件/表头/行数等致命错误 }
+  /tasks/import/confirm:
+    post: { summary: CSV 确认导入, security: [{ sessionCookie: [] }], parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }], responses: { '200': { description: 导入结果 } } }
+  /tasks/stats/completion:
+    get: { summary: 近七天完成统计, security: [{ sessionCookie: [] }], responses: { '200': { description: 统计 } } }
+  /lists:
+    get: { summary: 可见清单, security: [{ sessionCookie: [] }], responses: { '200': { description: 清单 } } }
+    post: { summary: 创建清单, security: [{ sessionCookie: [] }], responses: { '201': { description: 已创建 } } }
+  /lists/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    patch: { summary: 重命名清单, security: [{ sessionCookie: [] }], responses: { '200': { description: 已更新 } } }
+    delete: { summary: 删除清单（可迁移任务）, security: [{ sessionCookie: [] }], responses: { '200': { description: 已删除 } } }
+  /saved-views:
+    get:
+      summary: 保存视图（按当前用户隔离）
+      security: [{ sessionCookie: [] }]
+      responses: { '200': { description: 视图 }, '401': { description: 未登录 } }
+    post:
+      summary: 创建保存视图
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CsrfToken' }]
+      responses:
+        '201': { description: 已创建 }
+        '409': { description: 同名冲突 details.reason=SAVED_VIEW_NAME_CONFLICT }
+        '422': { description: 校验失败 }
+  /saved-views/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    patch:
+      summary: 更新视图
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CsrfToken' }]
+      responses:
+        '200': { description: 已更新 }
+        '409': { description: 同名冲突 details.reason=SAVED_VIEW_NAME_CONFLICT }
+    delete:
+      summary: 删除视图
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CsrfToken' }]
+      responses: { '200': { description: 已删除 } }
+  /projects:
+    get: { summary: 可见项目列表, security: [{ sessionCookie: [] }], responses: { '200': { description: 项目 } } }
+    post: { summary: 创建项目, security: [{ sessionCookie: [] }], responses: { '201': { description: 已创建 } } }
+  /projects/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    get: { summary: 项目详情, security: [{ sessionCookie: [] }], responses: { '200': { description: 项目 }, '404': { description: 不存在或无权 } } }
+    patch: { summary: 编辑项目, security: [{ sessionCookie: [] }], responses: { '200': { description: 已更新 } } }
+  /projects/{id}/members:
+    post: { summary: 添加成员/角色, security: [{ sessionCookie: [] }], responses: { '201': { description: 已添加 } } }
+  /projects/{id}/members/{userId}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: userId, in: path, required: true, schema: { type: string } }
+    patch: { summary: 修改成员角色, security: [{ sessionCookie: [] }], responses: { '200': { description: 已更新 } } }
+    delete: { summary: 移除成员（需先转移）, security: [{ sessionCookie: [] }], responses: { '200': { description: 已移除 }, '409': { description: 仍有未完成工作 } } }
+  /projects/{id}/transfer-owner:
+    post: { summary: 转移负责人, security: [{ sessionCookie: [] }], responses: { '200': { description: 已转移 } } }
+  /projects/{id}/commitments:
+    get: { summary: 承诺日期历史, security: [{ sessionCookie: [] }], responses: { '200': { description: 历史 } } }
+    post: { summary: 录入拟议承诺日期, security: [{ sessionCookie: [] }], responses: { '201': { description: 已录入 } } }
+  /projects/{id}/commitments/{commitmentId}/confirm:
+    post: { summary: 确认生效承诺日期, security: [{ sessionCookie: [] }], responses: { '200': { description: 已确认 } } }
+  /projects/{id}/delay-impact:
+    get: { summary: 延期路径与预计日期, security: [{ sessionCookie: [] }], responses: { '200': { description: 延期影响 } } }
+  /projects/{id}/workload:
+    get: { summary: 项目成员工时, security: [{ sessionCookie: [] }], responses: { '200': { description: 工时 } } }
+  /workload/preview:
+    get: { summary: 工时预览（只读）, security: [{ sessionCookie: [] }], responses: { '200': { description: 工时预览 } } }
+  /projects/{id}/milestones:
+    post: { summary: 创建里程碑, security: [{ sessionCookie: [] }], responses: { '201': { description: 已创建 } } }
+  /milestones/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    patch: { summary: 编辑里程碑/关联任务, security: [{ sessionCookie: [] }], responses: { '200': { description: 已更新 } } }
+    delete: { summary: 删除里程碑, security: [{ sessionCookie: [] }], responses: { '200': { description: 已删除 } } }
+  /milestones/{id}/achieve:
+    post: { summary: 标记/取消达成, security: [{ sessionCookie: [] }], responses: { '200': { description: 已更新 } } }
+  /projects/{id}/dependencies:
+    post: { summary: 添加依赖（环检测/跨项目权限）, security: [{ sessionCookie: [] }], responses: { '201': { description: 已添加 }, '409': { description: CYCLE } } }
+  /dependencies/{id}:
+    delete: { summary: 删除依赖, security: [{ sessionCookie: [] }], parameters: [{ name: id, in: path, required: true, schema: { type: string } }], responses: { '200': { description: 已删除 } } }
+  /batches:
+    get:
+      summary: 批次列表（latestReport 读时惰性跨天过期）
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: 批次
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/Batch'
+                        - type: object
+                          properties:
+                            latestReport:
+                              anyOf:
+                                - $ref: '#/components/schemas/LatestReport'
+                                - type: 'null'
+    post: { summary: 创建草稿批次（无当前候选）, security: [{ sessionCookie: [] }], responses: { '201': { description: 已创建 } } }
+  /batches/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: 批次详情（读时惰性跨天过期；projectCommitment 为项目承诺派生只读）
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: 批次（evidence.current/versions 含 fileId 与 downloadUrl；latestReport 含生命周期字段）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Batch'
+                  - type: object
+                    properties:
+                      evidence:
+                        type: array
+                        items:
+                          type: object
+                          additionalProperties: true
+                      projectCommitment:
+                        type: [object, 'null']
+                        properties:
+                          id: { type: string }
+                          effectiveDate: { type: string, format: date }
+                          confirmedAt: { type: string, format: date-time }
+                      latestReport:
+                        anyOf:
+                          - $ref: '#/components/schemas/LatestReport'
+                          - type: 'null'
+        '404': { description: 不存在或无权 }
+    patch: { summary: 草稿编辑, security: [{ sessionCookie: [] }], responses: { '200': { description: 已更新 } } }
+  /batches/{id}/cancel:
+    post: { summary: 取消批次, security: [{ sessionCookie: [] }], responses: { '200': { description: 已取消 }, '409': { description: 状态不允许/已交付 } } }
+  /batches/{id}/candidates:
+    post: { summary: 新增候选（不切换）, security: [{ sessionCookie: [] }], responses: { '201': { description: 候选 } } }
+  /batches/{id}/current-candidate:
+    post: { summary: 设为当前候选（进入审批中）, security: [{ sessionCookie: [] }], responses: { '200': { description: 已切换 } } }
+  /batches/{id}/evidence:
+    post:
+      summary: 上传材料（multipart，版本不可变）
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, purpose, name]
+              properties:
+                file: { type: string, format: binary }
+                purpose: { type: string, enum: [product, test, shared] }
+                name: { type: string }
+                note: { type: string }
+      responses:
+        '201': { description: 版本/失效侧/报告过期 }
+        '409': { description: 状态锁定 / DELIVERED_LOCKED }
+        '413': { description: 超过 MAX_UPLOAD_MB }
+        '415': { description: 扩展名/魔数不支持 }
+        '422': { description: 非 multipart 或字段校验失败 }
+  /batches/{id}/approvals:
+    get: { summary: 审批历史/当前侧状态, security: [{ sessionCookie: [] }], responses: { '200': { description: 审批 } } }
+    post: { summary: 通过/驳回, security: [{ sessionCookie: [] }], responses: { '201': { description: 已记录 } } }
+  /batches/{id}/confirm:
+    post: { summary: 确认交付（写快照并锁定）, security: [{ sessionCookie: [] }], responses: { '200': { description: 已交付 } } }
+  /batches/{id}/risk-summary:
+    get: { summary: 实时风险摘要（不落库）, security: [{ sessionCookie: [] }], responses: { '200': { description: 摘要 } } }
+  /batches/{id}/submit:
+    post:
+      summary: 兼容占位：不存在独立提交审批动作
+      description: 固定返回 409 INVALID_STATE（details.reason=USE_CURRENT_CANDIDATE）；请调用 /batches/{id}/current-candidate 设置当前候选并进入审批中。
+      security: [{ sessionCookie: [] }]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '409': { description: INVALID_STATE / USE_CURRENT_CANDIDATE }
+  /batches/{id}/reports:
+    get:
+      summary: 报告历史（读时惰性跨天过期）
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: 历史
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/ReportLifecycle'
+                        - type: object
+                          properties:
+                            id: { type: string }
+                            batchId: { type: string }
+                            generatedAt: { type: string, format: date-time }
+                            asOfDate: { type: string, format: date }
+                            conclusion: { type: string }
+                            blockedCount: { type: integer }
+                            attentionCount: { type: integer }
+        '404': { description: 不存在或无权 }
+    post:
+      summary: 生成正式报告（同事务替换旧有效报告）
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CsrfToken' }]
+      responses:
+        '201':
+          description: 新报告（当前唯一有效）+ supersededReportIds
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reportId, status, disposition, generatedAt, asOfDate, conclusion, blockedCount, attentionCount, supersededReportIds]
+                properties:
+                  reportId: { type: string }
+                  status: { type: string, enum: [valid] }
+                  disposition: { type: string, enum: [valid] }
+                  supersededBy: { type: [string, 'null'] }
+                  generatedAt: { type: string, format: date-time }
+                  asOfDate: { type: string, format: date }
+                  conclusion: { type: string }
+                  blockedCount: { type: integer }
+                  attentionCount: { type: integer }
+                  supersededReportIds: { type: array, items: { type: string } }
+        '409': { description: INVALID_STATE（草稿/已取消/无当前候选）或 CONFLICT（REPORT_CONCURRENT_GENERATE） }
+        '422': { description: 校验失败 }
+  /reports/{id}:
+    get:
+      summary: 报告正文/依据/风险项/过期事件（字段只读；读时惰性跨天过期）
+      security: [{ sessionCookie: [] }]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200':
+          description: 报告
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ReportLifecycle'
+                  - type: object
+                    properties:
+                      id: { type: string }
+                      batchId: { type: string }
+                      projectId: { type: string }
+                      generatedAt: { type: string, format: date-time }
+                      asOfDate: { type: string, format: date }
+                      conclusion: { type: string }
+                      blockedCount: { type: integer }
+                      attentionCount: { type: integer }
+                      basis: { type: object, additionalProperties: true }
+                      comparison: { type: [object, 'null'], additionalProperties: true }
+                      expirationEvents:
+                        type: array
+                        items: { $ref: '#/components/schemas/ExpirationEvent' }
+                      items: { type: array, items: { type: object, additionalProperties: true } }
+        '404': { description: 不存在或无权 }
+  /files/{fileId}:
+    get: { summary: 下载材料（鉴权）, security: [{ sessionCookie: [] }], parameters: [{ name: fileId, in: path, required: true, schema: { type: string } }], responses: { '200': { description: 文件流 }, '404': { description: 不存在或无权 } } }
+  /admin/users:
+    get:
+      summary: 账号列表（Admin）
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: 账号 }
+        '401': { description: 未登录 }
+        '403': { description: 非系统管理员 }
+    post:
+      summary: 创建成员账号（Admin）
+      description: |
+        仅接受 `username`、`displayName`、`password` 三个字段；其它字段（包括 `systemRole`、`timezone`、`dailyCapacityHours`）被忽略。
+        新账号固定 `system_role=user`、`timezone=config.DEFAULT_TIMEZONE`、`daily_capacity_hours=8`，并创建个人收件箱、写入 `user.create` 审计。
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, displayName, password]
+              properties:
+                username: { type: string, pattern: '^[a-zA-Z0-9_.-]{3,32}$' }
+                displayName: { type: string, maxLength: 60 }
+                password: { type: string, format: password, minLength: 8, maxLength: 128 }
+              additionalProperties: true
+      responses:
+        '201': { description: 已创建（id/username/displayName，默认普通用户） }
+        '401': { description: 未登录 }
+        '403': { description: 非系统管理员或 CSRF 校验失败 }
+        '409': { description: 用户名并发冲突或幂等键冲突 }
+        '422': { description: 字段校验失败或用户名已存在 }
+  /admin/users/{id}:
+    patch: { summary: 停用/启用/容量/显示名, security: [{ sessionCookie: [] }], parameters: [{ name: id, in: path, required: true, schema: { type: string } }], responses: { '200': { description: 已更新 } } }
+  /admin/users/{id}/reset-password:
+    post: { summary: 重置临时密码, security: [{ sessionCookie: [] }], parameters: [{ name: id, in: path, required: true, schema: { type: string } }], responses: { '200': { description: 临时密码只返回一次 } } }
+  /admin/audit:
+    get:
+      summary: 审计查询（仅管理员）
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: 审计（每条含 id/actorId/action/objectType/objectId/result/before/after/requestId/ip/createdAt）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        actorId: { type: [string, 'null'] }
+                        action: { type: string }
+                        objectType: { type: string }
+                        objectId: { type: [string, 'null'] }
+                        result: { type: string }
+                        before: { type: [object, 'null'], additionalProperties: true }
+                        after: { type: [object, 'null'], additionalProperties: true }
+                        requestId: { type: string }
+                        ip: { type: [string, 'null'] }
+                        createdAt: { type: string, format: date-time }
+        '403': { description: 非系统管理员 }
+  /demo/users:
+    get: { summary: 演示账号列表（仅 DEMO_MODE）, security: [{ sessionCookie: [] }], responses: { '200': { description: 账号 }, '404': { description: 生产关闭 } } }
+  /demo/actor:
+    post: { summary: 演示身份切换（仅 DEMO_MODE）, security: [{ sessionCookie: [] }], responses: { '200': { description: 会话 }, '404': { description: 生产关闭 } } }
+  /demo/flags:
+    post: { summary: 演示故障注入（仅 DEMO_MODE）, security: [{ sessionCookie: [] }], responses: { '200': { description: 开关 }, '404': { description: 生产关闭 } } }
+  /demo/reset:
+    post: { summary: 重置演示数据（Admin，仅 DEMO_MODE）, security: [{ sessionCookie: [] }], responses: { '200': { description: 已重置 }, '404': { description: 生产关闭/非管理员 } } }
